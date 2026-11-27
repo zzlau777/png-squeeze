@@ -199,7 +199,7 @@ function scanCandidates(data: Uint8Array): Candidates {
       let secondDist = 0;
       let chain = 0;
       const maxLen = Math.min(258, n - i);
-      while (cand >= 0 && i - cand <= 32768 && chain < 128) {
+      while (cand >= 0 && i - cand <= 32768 && chain < 64) {
         chain++;
         // Cheap rejection: a match here must beat `best` to matter, so first compare the byte at offset best.
         if (best === 0 || data[cand + best] === data[i + best]) {

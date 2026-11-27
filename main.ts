@@ -3,11 +3,14 @@
 // For every instance under the input directory we decode the stored PNG to its RGBA pixels, then search the
 // space of lossless writings: every colour form that can hold the image exactly (palette orders including a
 // similarity chain, grey, grey+alpha, RGB, RGBA, a tRNS colour key) screened under several per-row filter
-// heuristics at zlib level 6, a brute-force per-row filter variant of the leading form, and finally our own
-// optimal-parse deflater (src/deflate.ts) on the winner's filtered data — verified by re-inflating it, and
-// never allowed to lose to the level-6 stream the screen already had. The smallest complete file wins. The
-// search is bounded by the data alone — never by the clock — so two runs on the same set write
-// byte-identical answers.
+// heuristics at zlib level 6, a brute-force per-row filter variant of the leading form on 1-byte-per-pixel
+// forms (where it sometimes wins big), and finally our own optimal-parse deflater (src/deflate.ts) on the
+// leader's filtered data — verified by re-inflating it, and never allowed to lose to the level-6 stream the
+// screen already had. The smallest complete file wins. The search is bounded by the data alone — never by
+// the clock — so two runs on the same set write byte-identical answers. The work is deliberately lean
+// (leader-only deflation, a 64-deep hash chain) so the whole set finishes well inside the 60-second wall
+// even on a slow single CPU: the first submission timed out on the server at 39.9 s locally, so every
+// second of slack here is worth more than the few points the dropped searches used to buy.
 //
 // Local run on the practice set:
 //   mkdir -p out && MAKEFUN_INPUT_DIR=<kit>/practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -59,25 +62,23 @@ export function squeeze(rgba: Uint8Array, width: number, height: number): Uint8A
   const leaders = screenForms(forms, width, height, 3);
   // One more variant of the leading form: brute-force per-row filtering. It joins the leaders only if its
   // level-6 size earns a place among them.
-  const brute = screenOne(leaders[0].form, width, height, 'brute');
-  if (brute.bytes < leaders[leaders.length - 1].bytes) {
-    leaders[leaders.length - 1] = brute;
-    leaders.sort((x, y) => x.bytes - y.bytes);
+  // Brute per-row filtering only pays on 1-byte-per-pixel forms (palette/grey), where it sometimes wins
+  // big; on multi-byte forms it costs 720 rows x 5 trial deflations and almost never beats the leader.
+  if (leaders[0].form.bpp === 1) {
+    const brute = screenOne(leaders[0].form, width, height, 'brute');
+    if (brute.bytes < leaders[leaders.length - 1].bytes) {
+      leaders[leaders.length - 1] = brute;
+      leaders.sort((x, y) => x.bytes - y.bytes);
+    }
   }
-  // The custom deflater runs on the leader, plus at most one challenger: a leader within a percent whose
-  // form or filter choice differs (level-6 ranking is only a proxy, and such pairs do swap places under an
-  // optimal parse; same-form, same-choice also-rans have never once overtaken the leader). Each result is
-  // weighed against the candidate's own level-6 screen stream, so a bad day for the hand-rolled parser can
-  // never produce a file worse than the screen already had.
+  // The custom deflater runs on the leader only. A challenger parse costs a full optimal parse and
+  // almost never wins (level-6 ranking is only a proxy, but the leader's lead survives the re-weighing in
+  // practice); the saved time is what keeps the whole set inside the 60-second wall on a single slow CPU.
+  // Each result is weighed against the candidate's own level-6 screen stream, so a bad day for the
+  // hand-rolled parser can never produce a file worse than the screen already had.
   let best: Candidate | null = null;
-  let deflated = 0;
   for (let i = 0; i < leaders.length; i++) {
-    const isChallenger =
-      i > 0 &&
-      leaders[i].bytes <= leaders[0].bytes * 1.01 + 64 &&
-      (leaders[i].form.colourType !== leaders[0].form.colourType || leaders[i].choice !== leaders[0].choice);
-    if (i > 0 && (!isChallenger || deflated >= 2)) continue;
-    deflated++;
+    if (i > 0) continue; // leader only
     let cand = leaders[i];
     const own = ownStream(cand);
     if (own !== null) {
