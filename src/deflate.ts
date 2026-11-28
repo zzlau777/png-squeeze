@@ -4,7 +4,7 @@
 // stretch of filtered scanlines the way zopfli's does. The work is a function of the bytes alone — never of the
 // clock — so two runs emit the same stream.
 //
-// Pipeline per block: a hash-chain scan records up to two match candidates per position; a lazy parse of the
+// Pipeline per block: a hash-chain scan records up to three match candidates per position; a lazy parse of the
 // block gathers symbol statistics; length-limited Huffman lengths turn those into bit costs; a shortest-path
 // parse then picks literals and matches minimising the block's true bit count; the block is written with a
 // dynamic Huffman table, or with the fixed table when that prices lower for the chosen tokens.
@@ -175,11 +175,15 @@ interface Candidates {
   dist1: Uint16Array;
   len2: Uint16Array;
   dist2: Uint16Array;
+  len3: Uint16Array;
+  dist3: Uint16Array;
 }
 
 /**
- * Scan the data once, recording up to two match candidates (distinct distances, longest first) per position.
+ * Scan the data once, recording up to three match candidates (distinct distances, longest first) per position.
  * Every position is inserted into the hash chains as the scan passes it, so candidates never depend on a parse.
+ * The chain is walked 192 deep with no early stop: measured on the practice set, the deeper walk and the
+ * third candidate are worth far more per second than any other use of the time they take.
  */
 function scanCandidates(data: Uint8Array): Candidates {
   const n = data.length;
@@ -187,6 +191,8 @@ function scanCandidates(data: Uint8Array): Candidates {
   const dist1 = new Uint16Array(n);
   const len2 = new Uint16Array(n);
   const dist2 = new Uint16Array(n);
+  const len3 = new Uint16Array(n);
+  const dist3 = new Uint16Array(n);
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
   for (let i = 0; i < n; i++) {
@@ -197,9 +203,11 @@ function scanCandidates(data: Uint8Array): Candidates {
       let bestDist = 0;
       let second = 0;
       let secondDist = 0;
+      let third = 0;
+      let thirdDist = 0;
       let chain = 0;
       const maxLen = Math.min(258, n - i);
-      while (cand >= 0 && i - cand <= 32768 && chain < 64) {
+      while (cand >= 0 && i - cand <= 32768 && chain < 192) {
         chain++;
         // Cheap rejection: a match here must beat `best` to matter, so first compare the byte at offset best.
         if (best === 0 || data[cand + best] === data[i + best]) {
@@ -208,18 +216,24 @@ function scanCandidates(data: Uint8Array): Candidates {
           if (l >= 3) {
             const d = i - cand;
             if (l > best) {
+              third = second;
+              thirdDist = secondDist;
               second = best;
               secondDist = bestDist;
               best = l;
               bestDist = d;
               if (best >= maxLen) break;
             } else if (l > second && d !== bestDist) {
+              third = second;
+              thirdDist = secondDist;
               second = l;
               secondDist = d;
+            } else if (l > third && d !== bestDist && d !== secondDist) {
+              third = l;
+              thirdDist = d;
             }
           }
         }
-        if (best >= 48 && chain >= 24) break;
         cand = prev[cand];
       }
       if (best >= 3) {
@@ -229,12 +243,16 @@ function scanCandidates(data: Uint8Array): Candidates {
           len2[i] = second;
           dist2[i] = secondDist;
         }
+        if (third >= 3) {
+          len3[i] = third;
+          dist3[i] = thirdDist;
+        }
       }
       prev[i] = head[h];
       head[h] = i;
     }
   }
-  return { len1, dist1, len2, dist2 };
+  return { len1, dist1, len2, dist2, len3, dist3 };
 }
 
 // ---- tokens ----
@@ -325,11 +343,11 @@ function optimalTokens(
       back[i + 1] = i;
       backDist[i + 1] = 0;
     }
-    // Match steps from up to two candidates.
-    for (let c = 0; c < 2; c++) {
-      const maxLen = c === 0 ? cand.len1[pos] : cand.len2[pos];
+    // Match steps from up to three candidates.
+    for (let c = 0; c < 3; c++) {
+      const maxLen = c === 0 ? cand.len1[pos] : c === 1 ? cand.len2[pos] : cand.len3[pos];
       if (maxLen < 3) continue;
-      const dist = c === 0 ? cand.dist1[pos] : cand.dist2[pos];
+      const dist = c === 0 ? cand.dist1[pos] : c === 1 ? cand.dist2[pos] : cand.dist3[pos];
       const cap = Math.min(maxLen, n - i);
       if (cap < 3) continue;
       const dPart = distCost[DIST_SYM[dist]] + DIST_EXT[dist] * 256;
@@ -509,10 +527,10 @@ interface ParsedBlock {
 }
 
 /**
- * Parse one block: optimal parse under a cost model built from a lazy parse, then one refinement round —
+ * Parse one block: optimal parse under a cost model built from a lazy parse, then refinement rounds —
  * rebuild the cost model from the optimal parse's own token statistics and parse again, keeping whichever
  * parse writes fewer bytes under its own true table. The first model is only an estimate of the block's
- * symbol prices; the second parse is priced by something much closer to the truth.
+ * symbol prices; later parses are priced by something much closer to the truth.
  */
 function parseBlock(data: Uint8Array, cand: Candidates, start: number, end: number, rounds: number): ParsedBlock {
   let stats = tokenStats(lazyTokens(data, cand, start, end), true);
@@ -551,9 +569,10 @@ function parseBlock(data: Uint8Array, cand: Candidates, start: number, end: numb
 export function deflateOptimal(data: Uint8Array, blockSize: number): Uint8Array {
   const w = new BitWriter();
   const cand = scanCandidates(data);
-  // The refinement round buys about a percent on smaller streams; on multi-megabyte ones the single parse
-  // keeps the whole set's running time in budget. The split is a function of the data size alone.
-  const rounds = data.length <= 2_000_000 ? 2 : 1;
+  // Refinement rounds buy about a percent on smaller streams, and a third round still pays there; on
+  // multi-megabyte ones the single parse keeps the whole set's running time in budget. The split is a
+  // function of the data size alone.
+  const rounds = data.length <= 2_000_000 ? 3 : 1;
   const blocks: ParsedBlock[] = [];
   for (let start = 0; start < Math.max(data.length, 1); start += blockSize) {
     const end = Math.min(data.length, start + blockSize);

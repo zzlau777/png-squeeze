@@ -339,7 +339,7 @@ export function filteredSamples(
 
 /** The filter choices screened for a form of the given bytes-per-pixel. */
 export function filterChoicesFor(bpp: number): FilterChoice[] {
-  return bpp === 1 ? [0, 'minsum', 'entropy'] : [0, 2, 'minsum', 'entropy']; // 'pairs' never leads on multi-byte forms
+  return bpp === 1 ? [0, 'minsum', 'entropy'] : [0, 2, 'minsum', 'entropy', 'pairs'];
 }
 
 const SCREEN6 = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
